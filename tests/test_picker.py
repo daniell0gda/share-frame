@@ -21,6 +21,8 @@ class PickerTest(unittest.TestCase):
         self.write("busctl-exit", "0")
         self.write_executable("bin/busctl", f'cat {self.path("portal-objects")}\nexit "$(cat {self.path("busctl-exit")})"\n')
         self.write_executable("bin/fallback-picker", "exit 1\n")
+        # The picker checks the monitor against hyprctl; pretend DP-1 is connected.
+        self.write_executable("bin/hyprctl", """echo '[{"name":"DP-1","description":"Fake DP-1","width":5120,"height":1440,"scale":1,"transform":0,"focused":true,"disabled":false}]'\n""")
         self.waiting_requests()
 
     def make_dir(self, name):

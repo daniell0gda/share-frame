@@ -51,22 +51,27 @@ case "$choice" in
     touch "$SHARING"
     "$HERE/share-frame" show >/dev/null 2>&1
     st=$("$HERE/share-frame" status 2>/dev/null)   # "locked shown DP-1 WxH+X+Y"
-    sel=$(/usr/bin/python3 - "$st" "$CONF" <<'P'
+    sel=$(/usr/bin/python3 - "$st" "$CONF" "$HERE" <<'P'
 import re, sys
-st, conf = sys.argv[1], sys.argv[2]
+st, conf, here = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, here)
+from sf_core import load, selection_for, log
 m = re.search(r"(\S+) (\d+)x(\d+)\+(-?\d+)\+(-?\d+)$", st)
 if m:
-    mon, w, h, x, y = m.groups()
+    _mon, w, h, x, y = m.groups()          # geometry the daemon is drawing
 else:
-    c = {}
-    for l in open(conf):
-        if "=" in l and not l.lstrip().startswith("#"):
-            k, v = l.split("=", 1); c[k.strip()] = v.split(" #")[0].strip()
-    mon, x, y, w, h = c.get("monitor", ""), c["x"], c["y"], c["width"], c["height"]
-print(f"region:{mon}@{x},{y},{w},{h}")
+    c = load(conf)
+    x, y, w, h = c["x"], c["y"], c["width"], c["height"]
+saved = load(conf).get("monitor", "")       # identity from the config (connector or desc:...)
+name, g = selection_for(saved, (x, y, w, h))
+if name is None:
+    log("no enabled monitor; not emitting a region")
+    sys.exit(1)
+x, y, w, h = g
+print(f"region:{name}@{x},{y},{w},{h}")
 P
 )
-    echo "[SELECTION]/$sel" ;;
+    [[ -n $sel ]] && echo "[SELECTION]/$sel" || exit 1 ;;
   other) fallback "$@" ;;
   *) exit 1 ;;
 esac

@@ -77,9 +77,13 @@ class Frame:
 
     def reload(self, reset=False):
         self.c = load(CONF)
+        self.saved_monitor = self.c["monitor"]      # identity as written in the config
         mons = self.monitors()
-        name = fallback_monitor(self.c["monitor"], mons) or next(iter(mons), "")
-        self.mon = mons.get(name); self.c["monitor"] = name
+        hm, reason = resolve_monitor(self.saved_monitor)
+        name = hm["name"] if hm else ""
+        if name not in mons:                         # GDK and hyprctl disagree: old behaviour
+            name = fallback_monitor(name, mons) or next(iter(mons), "")
+        self.mon = mons.get(name); self.resolved_monitor = name
         geo = self.mon.get_geometry() if self.mon else None
         self.mw, self.mh = (geo.width, geo.height) if geo else (1920, 1080)
         try: g = [int(float(self.c[k])) for k in ("x", "y", "width", "height")]
@@ -100,7 +104,8 @@ class Frame:
             .sf-label {{ color: white; font-family: monospace; font-size: 12px; }}""")
         LS.set_monitor(self.win, self.mon)
         self.place()
-        if [str(v) for v in self.g] != [self.c[k] for k in ("x", "y", "width", "height")] or reset:
+        if reset or ([str(v) for v in self.g] != [self.c[k] for k in ("x", "y", "width", "height")]
+                     and self.resolved_monitor == self.saved_monitor):
             self.persist()
 
     def place(self):
@@ -151,7 +156,7 @@ class Frame:
 
     def persist(self):
         c = load(CONF); c.update(dict(zip(("x", "y", "width", "height"), map(str, self.g))))
-        c["monitor"] = self.c["monitor"]; save(CONF, c); self.c.update(c)
+        c["monitor"] = self.saved_monitor; save(CONF, c); self.c.update(c)   # never write a fallback back
 
     # pointer: surface == monitor, so event coords are monitor coords ---------
     def hover(self, z):
@@ -206,7 +211,7 @@ class Frame:
         if c == "ping": return "pong"
         if c == "status":
             return ("edit" if self.editing else "locked") + (" shown" if v else " hidden") + \
-                f" {self.c['monitor']} {self.g[2]}x{self.g[3]}+{self.g[0]}+{self.g[1]}"
+                f" {self.resolved_monitor} {self.g[2]}x{self.g[3]}+{self.g[0]}+{self.g[1]}"
         if c == "toggle": self.win.set_visible(not v); return "shown" if not v else "hidden"
         if c == "show": self.win.set_visible(True); self.apply_input(); return "shown"
         if c == "hide": self.win.set_visible(False); return "hidden"
@@ -217,10 +222,67 @@ class Frame:
         if c == "quit": GLib.idle_add(self.app.quit); return "bye"
         return "?"
 
+MONITOR_EVENTS = ("monitoradded>>", "monitoraddedv2>>", "monitorremoved>>", "monitorremovedv2>>")
+
+def watch_hypr_events(frame):
+    """Re-resolve the monitor when Hyprland reports a monitor hotplug (event socket2)."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if not sig:
+        base = os.path.join(runtime, "hypr")
+        dirs = [d for d in (os.listdir(base) if os.path.isdir(base) else [])
+                if os.path.exists(os.path.join(base, d, ".socket2.sock"))]
+        sig = max(dirs, key=lambda d: os.path.getmtime(os.path.join(base, d))) if dirs else None
+    if not sig:
+        log("Hyprland event socket not found; monitor hotplug will not be tracked"); return
+    path = os.path.join(runtime, "hypr", sig, ".socket2.sock")
+    state = {"sock": None, "buf": b""}
+
+    def on_data(fd, cond):
+        try:
+            data = state["sock"].recv(8192) if not (cond & (GLib.IO_HUP | GLib.IO_ERR)) else b""
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            state["sock"].close(); state["sock"] = None
+            GLib.timeout_add_seconds(5, connect)
+            return False
+        state["buf"] += data
+        *lines, state["buf"] = state["buf"].split(b"\n")
+        if any(l.decode(errors="replace").startswith(MONITOR_EVENTS) for l in lines):
+            # Hyprland/GDK need a moment to finish adding or removing the output
+            GLib.timeout_add(500, on_hotplug)
+        return True
+
+    def on_hotplug():
+        before = frame.resolved_monitor
+        try:
+            frame.reload()
+        except Exception as e:
+            log(f"monitor hotplug: reload failed: {e}")
+            return False
+        log(f"monitor hotplug: frame monitor {before} -> {frame.resolved_monitor}")
+        return False
+
+    def connect():
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(path); s.setblocking(False)
+        except OSError as e:
+            log(f"cannot connect to Hyprland event socket: {e}; retrying")
+            return True
+        state["sock"] = s
+        GLib.io_add_watch(s.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, on_data)
+        return False
+
+    connect()
+
 def main():
     app = Gtk.Application(application_id="dev.ferens.ShareFrame")
     def activate(app):
         f = Frame(app); app.hold()
+        watch_hypr_events(f)
         srv = socket.socket(socket.AF_UNIX); srv.bind(SOCK); srv.listen(4)
         def on_conn(fd, _cond):
             conn, _ = srv.accept()

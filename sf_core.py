@@ -1,5 +1,5 @@
 """share-frame: config + pure geometry (no GTK), shared by daemon and tests."""
-import json, os, re, subprocess
+import json, os, re, subprocess, sys
 
 DEFAULTS = {"monitor": "", "x": "100", "y": "100", "width": "1280", "height": "720",
             "color": "#89b4fa", "border": "4", "opacity": "1.0", "hide_delay": "1"}
@@ -36,16 +36,94 @@ def close_inherited_fds():
 def save_pick(path, x, y, w, h):
     x, y, w, h = map(int, (x, y, w, h))
     c = load(path)
-    mons = json.loads(subprocess.check_output(["hyprctl", "monitors", "-j"]))
-    for m in mons:
-        mw, mh = (m["width"], m["height"]) if m["transform"] % 2 == 0 else (m["height"], m["width"])
-        mw, mh = int(mw / m["scale"]), int(mh / m["scale"])
+    for m in hypr_monitors():
+        mw, mh = logical_size(m)
         if m["x"] <= x < m["x"] + mw and m["y"] <= y < m["y"] + mh:
-            c.update(monitor=m["name"], x=x - m["x"], y=y - m["y"])
+            c.update(monitor=stable_id(m), x=x - m["x"], y=y - m["y"])
             break
     c.update(width=w, height=h)
     save(path, c)
 
+
+# ---- monitor identity -------------------------------------------------------
+# The config may name a monitor by connector ("DP-2") or by the stable
+# description Hyprland reports ("desc:Dell Inc. Dell U4919DW 74RZWP2"). Connector
+# names change when a cable moves to another port; the description does not.
+DESC_PREFIX = "desc:"
+
+def log(msg):
+    print(f"share-frame: {msg}", file=sys.stderr, flush=True)
+
+def hypr_monitors():
+    """Enabled monitors from `hyprctl monitors -j` (disabled outputs are left out)."""
+    override = os.environ.get("SHARE_FRAME_MONITORS_JSON")
+    try:
+        data = json.loads(override) if override else json.loads(
+            subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, timeout=3))
+    except Exception as e:
+        log(f"cannot list monitors: {e}")
+        return []
+    return [m for m in data if not m.get("disabled")]
+
+def logical_size(m):
+    w, h = m["width"], m["height"]
+    if m.get("transform", 0) % 2:
+        w, h = h, w
+    scale = m.get("scale") or 1
+    return int(w / scale), int(h / scale)
+
+def monitor_description(m):
+    d = (m.get("description") or "").strip()
+    if d:
+        return d
+    return " ".join(p for p in ((m.get("make") or "").strip(), (m.get("model") or "").strip(),
+                                (m.get("serial") or "").strip()) if p)
+
+def stable_id(m):
+    d = monitor_description(m)
+    return DESC_PREFIX + d if d else m["name"]
+
+def resolve_monitor(saved, monitors=None):
+    """Resolve the saved monitor identity to a currently enabled monitor.
+
+    Order: connector name, description (with or without "desc:"), the focused
+    monitor, the first enabled monitor. Returns (monitor_dict_or_None, reason).
+    """
+    mons = hypr_monitors() if monitors is None else monitors
+    saved = (saved or "").strip()
+    if saved and not saved.lower().startswith(DESC_PREFIX):
+        for m in mons:
+            if m["name"] == saved:
+                return m, "connector"
+    want = saved[len(DESC_PREFIX):].strip() if saved.lower().startswith(DESC_PREFIX) else saved
+    if want:
+        for m in mons:
+            if monitor_description(m).lower() == want.lower():
+                return m, "description"
+    for m in mons:
+        if m.get("focused"):
+            if saved: log(f"saved monitor {saved!r} not found; using focused monitor {m['name']}")
+            return m, "focused"
+    if mons:
+        if saved: log(f"saved monitor {saved!r} not found; using first enabled monitor {mons[0]['name']}")
+        return mons[0], "first-enabled"
+    log(f"no enabled monitor found (saved {saved!r})")
+    return None, "none"
+
+def clamp_region(x, y, w, h, mw, mh):
+    """Keep the shared rectangle itself inside a mw x mh monitor."""
+    x, y, w, h = int(x), int(y), int(w), int(h)
+    w = max(1, min(w, mw)); h = max(1, min(h, mh))
+    x = max(0, min(x, mw - w)); y = max(0, min(y, mh - h))
+    return x, y, w, h
+
+def selection_for(saved_monitor, geom, monitors=None):
+    """Return (connector, (x, y, w, h)) for xdph, never naming a missing monitor."""
+    m, _reason = resolve_monitor(saved_monitor, monitors)
+    if m is None:
+        return None, None
+    mw, mh = logical_size(m)
+    return m["name"], clamp_region(*geom, mw, mh)
 
 
 # ---- pure geometry (unit-tested in tests/test_geometry.py) ------------------
@@ -79,6 +157,7 @@ def offscreen(g, mw, mh):
     return x < 0 or y < 0 or x + w > mw or y + h > mh or w < MIN_W or h < MIN_H
 
 def fallback_monitor(saved, available):
+    """Kept for callers that pass connector names; prefer resolve_monitor()."""
     return saved if saved in available else focused_monitor()
 
 def default_geom(mw, mh):

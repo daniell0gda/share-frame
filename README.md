@@ -186,7 +186,7 @@ Known limits of the auto-hide:
 `~/.config/share-frame/config` (written by `pick`/`edit`, safe to edit by hand, then run `share-frame reload`):
 
 ```ini
-monitor = DP-1      # Hyprland output name; empty/unknown = focused monitor
+monitor = desc:Dell Inc. Dell U4919DW 74RZWP2   # stable monitor identity (see below)
 x = 200             # shared rectangle, monitor-local logical pixels
 y = 300
 width = 1920
@@ -196,6 +196,36 @@ border = 4          # px, drawn outside the rectangle
 opacity = 1.0
 hide_delay = 1      # seconds the frame stays after the last share stops
 ```
+
+### Monitor
+
+`monitor` says which screen the frame belongs to. Two forms work:
+
+- **Description (recommended):** `monitor = desc:<description>`, using the `description`
+  from `hyprctl monitors -j` (make, model and serial), for example
+  `desc:Dell Inc. Dell U4919DW 74RZWP2`. The description stays the same when the cable
+  moves to another port, so `DP-1` becoming `DP-2` does not break the share.
+- **Connector name:** `monitor = DP-2` is still supported. It breaks if that connector
+  is no longer connected.
+
+`share-frame pick` saves the description form.
+
+Before drawing the frame or sending the region to the share portal, share-frame looks up
+the saved monitor among the enabled monitors. It tries, in order:
+
+1. the connector name, if the saved value is one and it is connected;
+2. the description (with or without the `desc:` prefix);
+3. the focused monitor;
+4. the first enabled monitor.
+
+The region is clamped so it fits inside the chosen monitor. A monitor that is not
+connected is never sent to the portal. Each fallback is logged to stderr, for example
+`share-frame: saved monitor 'DP-1' not found; using focused monitor DP-2`.
+
+The daemon also listens on Hyprland's event socket
+(`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock`). When a monitor is
+plugged in or unplugged (`monitoradded`, `monitoraddedv2`, `monitorremoved`), it looks up
+the monitor again and redraws the frame.
 
 ## Troubleshooting
 
